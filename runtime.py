@@ -88,7 +88,7 @@ except ImportError:  # 直接以脚本方式运行 runtime.py 时
 
 # ---------- 配置常量 ----------
 CONFIG_PATH = str(PROJECT_DIR / "config" / "qq_manifest.json")
-CONFIG_EXAMPLE_PATH = str(PROJECT_DIR / "config" / "qq_manifest.example.json")
+CONFIG_EXAMPLE_PATH = str(Path(__file__).resolve().parent / "defaults" / "qq_manifest.json")
 IDENTITY_FILE = str(PROJECT_DIR / "data" / "test" / "qq_identity.json")
 GROUP_NAMES_FILE = str(PROJECT_DIR / "data" / "test" / "qq_group_names.json")
 WS_HOST = os.environ.get("WS_HOST", "0.0.0.0")
@@ -482,7 +482,30 @@ def _app_mark_seen(message_id: str) -> bool:
         return False
 
 
-def _app_record_message(group_id: str, message_id: str, line: str, push: bool = True) -> bool:
+def _transcript_parts(item, default_ts: float = None):
+    """兼容 (ts, line) 元组和旧字符串形式，返回 (真实时间戳, 文本)。"""
+    if isinstance(item, (tuple, list)) and len(item) >= 2:
+        try:
+            ts = float(item[0])
+        except (TypeError, ValueError):
+            ts = None
+        if ts is None or ts <= 0:
+            ts = float(default_ts if default_ts is not None else time.time())
+        return ts, str(item[1] or "").strip()
+    ts = float(default_ts if default_ts is not None else time.time())
+    return ts, str(item or "").strip()
+
+
+def _transcript_lines(items):
+    return [text for _ts, text in (_transcript_parts(item) for item in items) if text]
+
+
+def _timed_pairs(items):
+    return [_transcript_parts(item) for item in items]
+
+
+def _app_record_message(group_id: str, message_id: str, line: str,
+                        push: bool = True, real_ts: float = None) -> bool:
     """把一条已读内容写入对话记录；push=True 时同时交给主进程。
 
     返回 True 表示本次确实写入了对话记录；False 表示重复消息被跳过。
@@ -493,11 +516,17 @@ def _app_record_message(group_id: str, message_id: str, line: str, push: bool = 
         return False
     if _app_mark_seen(message_id):
         return False
+    try:
+        msg_ts = float(real_ts) if real_ts is not None else time.time()
+    except (TypeError, ValueError):
+        msg_ts = time.time()
+    if msg_ts <= 0:
+        msg_ts = time.time()
     with _app_lock:
         transcript = _app_transcript.setdefault(group_id, deque(maxlen=_APP_TRANSCRIPT_MAX))
         at_bottom = bool(_app_at_bottom.get(group_id, True))
         overflow = transcript.maxlen is not None and len(transcript) >= transcript.maxlen
-        transcript.append(line)
+        transcript.append((msg_ts, line))
         if at_bottom:
             _app_read_start[group_id] = max(0, len(transcript) - 6)
         else:
@@ -509,7 +538,7 @@ def _app_record_message(group_id: str, message_id: str, line: str, push: bool = 
         _app_at_bottom[group_id] = at_bottom
         can_push = bool(_app_open and str(_app_current_group) == group_id)
     if push and can_push:
-        _app_context().remember(line)
+        _app_context().remember(line, real_ts=msg_ts)
     return True
 
 
@@ -659,18 +688,27 @@ async def app_open_conversation(group_id: str) -> dict:
                     _app_mark_seen(record_id)
                 line = str(record.get("line") or "").strip()
                 if line:
-                    transcript.append(line)
+                    ts, _ = _transcript_parts(
+                        (record.get("ts"), line),
+                        default_ts=time.time(),
+                    )
+                    transcript.append((ts, line))
+        preview_pairs = []
         for message_id, data, preview in pending:
             # 富消息（小程序/聊天记录）的预览只是占位：正文要等后台解析出摘要。
             # 这里不写进对话记录、也不标记已读，避免摘要被 message_id 去重吞掉。
+            msg_ts = _message_real_time(data)
             if rich_message.has_rich_segments(data.get("message") or []):
                 previews.append(preview)
+                preview_pairs.append((msg_ts, preview))
                 continue
             if _app_mark_seen(message_id):
                 previews.append(preview)
+                preview_pairs.append((msg_ts, preview))
                 continue
-            transcript.append(preview)
+            transcript.append((msg_ts, preview))
             previews.append(preview)
+            preview_pairs.append((msg_ts, preview))
         _app_read_start[group_id] = max(0, len(transcript) - 6)
         _app_archive_cursor[group_id] = (
             _chat_store.cursor(archived[0]) if archived else None
@@ -690,6 +728,7 @@ async def app_open_conversation(group_id: str) -> dict:
     if not get_group_name(group_id):
         await _ensure_group_name(group_id, timeout=5.0)
     label = _conversation_label(group_id)
+    timed_content_lines = []
     if delegate:
         detail = f"我点开了{label}的对话，让电脑看看窗口"
         content_lines = []
@@ -698,18 +737,21 @@ async def app_open_conversation(group_id: str) -> dict:
             detail = f"我点开了{label}的对话，看到 {len(previews)} 条未读"
         else:
             detail = f"我点开了{label}的对话"
-        content_lines = list(recent[-6:])
-        transcript_set = set(transcript)
-        for line in previews[-8:]:
-            if line not in transcript_set and line not in content_lines:
-                content_lines.append(line)
-        content_lines = content_lines[-12:]
+        content_items = [_transcript_parts(item) for item in recent]
+        seen_lines = {line for _ts, line in content_items}
+        for ts, line in preview_pairs[-8:]:
+            if line and line not in seen_lines:
+                content_items.append((ts, line))
+                seen_lines.add(line)
+        timed_content_lines = content_items[-12:]
+        content_lines = [line for _ts, line in timed_content_lines]
     logger.info(f"[QQ软件] {detail}")
     return {
         "ok": True,
         "detail": detail,
         "conversation": group_id,
         "content_lines": content_lines,
+        "timed_content_lines": timed_content_lines,
     }
 
 
@@ -742,19 +784,22 @@ async def app_read_earlier(group_id: str = "") -> dict:
             _app_read_start[group_id] = new_start
             _app_at_bottom[group_id] = False
     if chunk:
+        timed_chunk = _timed_pairs(chunk)
         return {
             "ok": True,
             "detail": "我往上翻了翻，看到更早的对话",
             "conversation": group_id,
-            "content_lines": chunk,
+            "content_lines": [line for _ts, line in timed_chunk],
+            "timed_content_lines": timed_chunk,
         }
 
     # 内存缓冲到头：继续从持久化聊天记录取更早的内容。
     with _app_lock:
         cursor = _app_archive_cursor.get(group_id)
         known_lines = {}
-        for line in items:
-            known_lines[line] = known_lines.get(line, 0) + 1
+        for _ts, line in (_transcript_parts(item) for item in items):
+            if line:
+                known_lines[line] = known_lines.get(line, 0) + 1
         known_ids = set(_app_seen_transcript_ids)
     if cursor:
         if isinstance(cursor, (tuple, list)) and len(cursor) >= 2:
@@ -763,13 +808,13 @@ async def app_read_earlier(group_id: str = "") -> dict:
             cursor_ts, cursor_seq = float(cursor), None
     else:
         cursor_ts, cursor_seq = _chat_store.latest_ts(group_id) + 1.0, None
-    older = []
+    older_timed = []
     for _ in range(3):
         batch = _chat_store.earlier(
             group_id, cursor_ts, 30, before_seq=cursor_seq,
         )
         if not batch:
-            older = []
+            older_timed = []
             break
         cursor_ts, cursor_seq = _chat_store.cursor(batch[0])
         new_records = []
@@ -786,23 +831,31 @@ async def app_read_earlier(group_id: str = "") -> dict:
             new_records.append(record)
         if new_records:
             chunk_records = new_records[-6:]
-            older = [
-                str(record.get("line") or "").strip() for record in chunk_records
-            ]
+            older_timed = []
+            for record in chunk_records:
+                line = str(record.get("line") or "").strip()
+                if not line:
+                    continue
+                ts, _ = _transcript_parts(
+                    (record.get("ts"), line),
+                    default_ts=time.time(),
+                )
+                older_timed.append((ts, line))
             cursor_ts, cursor_seq = _chat_store.cursor(chunk_records[0])
             break
     with _app_lock:
         _app_archive_cursor[group_id] = (
             (cursor_ts, cursor_seq) if cursor_seq is not None else cursor_ts
         )
-        if older:
+        if older_timed:
             _app_at_bottom[group_id] = False
-    if older:
+    if older_timed:
         return {
             "ok": True,
             "detail": "我往上翻了翻，从聊天记录里看到更早的对话",
             "conversation": group_id,
-            "content_lines": older,
+            "content_lines": [line for _ts, line in older_timed],
+            "timed_content_lines": older_timed,
         }
     return {"ok": False, "detail": "再往前翻，已经没有更早的对话了"}
 
@@ -818,12 +871,21 @@ async def app_scroll_to_bottom() -> dict:
         _app_read_start[group_id] = max(0, len(items) - 6)
         _app_at_bottom[group_id] = True
     if not items:
-        items = [str(r.get("line") or "") for r in _chat_store.tail(group_id, 6)]
+        items = [
+            (
+                record.get("ts") or time.time(),
+                str(record.get("line") or ""),
+            )
+            for record in _chat_store.tail(group_id, 6)
+            if str(record.get("line") or "").strip()
+        ]
+    timed_items = _timed_pairs(items[-6:])
     return {
         "ok": True,
         "detail": "我回到了最新消息",
         "conversation": group_id,
-        "content_lines": [line for line in items[-6:] if line],
+        "content_lines": [line for _ts, line in timed_items if line],
+        "timed_content_lines": timed_items,
     }
 
 
@@ -943,7 +1005,7 @@ class QQManifest:
                 logger.info(f"已从 {example_path} 创建默认配置文件 {CONFIG_PATH}")
             else:
                 with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
-                    json.dump({"whitelist_groups": [], "name_mapping": {}}, f, ensure_ascii=False, indent=2)
+                    json.dump({"whitelist_groups": [], "group_names": {}, "name_mapping": {}}, f, ensure_ascii=False, indent=2)
                 logger.info(f"已创建空白的配置文件 {CONFIG_PATH}")
             logger.error("前往qq_manifest.json中修改群聊白名单")
             BUS.task_error.emit("前往qq_manifest.json中修改群聊白名单")
@@ -1653,8 +1715,12 @@ async def _handle_rich_message_shortcut(
         sent_items, line, event_time,
     )
     if app_can_read(group_id):
-        if not _app_record_message(group_id, message_id, line):
-            _app_context().remember(line)
+        if not _app_record_message(
+            group_id, message_id, line, real_ts=event_time or None
+        ):
+            _app_context().remember(
+                line, real_ts=event_time if event_time else None
+            )
 
     PROBE.bump("message.chat_record_summary")
     logger.info(
@@ -2125,7 +2191,9 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
             line = f"{sender_name}叫了{BOT_NAME}一声"
             _archive_enriched(group_id, message_id, sender_name, "", "叫了一声", line, msg_time)
             if app_can_read(group_id):
-                _app_record_message(group_id, message_id, line)
+                _app_record_message(
+                    group_id, message_id, line, real_ts=msg_time
+                )
             return
         # 判断是否处于刚被吵醒的迷糊锁定状态
         if BIORHYTHM.woke_by_user and time.time() < BIORHYTHM.awake_until:
@@ -2152,7 +2220,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
         line = f"{sender_name}叫了{BOT_NAME}一声"
         _archive_enriched(group_id, message_id, sender_name, "", "叫了一声", line, msg_time)
         if app_can_read(group_id):
-            _app_record_message(group_id, message_id, line)
+            _app_record_message(group_id, message_id, line, real_ts=msg_time)
         BUS.message.emit(BOT_NAME, wake_reply, "QQ")
         return
 
@@ -2243,7 +2311,9 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
         media_line = _app_line_from_message(sender_name, clean_text, media_list, target_name, quote_info)
         _archive_enriched(group_id, message_id, sender_name, clean_text, media_text, media_line, msg_time)
         if app_can_read(group_id):
-            _app_record_message(group_id, message_id, media_line)
+            _app_record_message(
+                group_id, message_id, media_line, real_ts=msg_time
+            )
         logger.info(f"纯媒体消息：0 次理解层，记忆入库 {len(user_mem_ids)} 条")
         BUS.message.emit(BOT_NAME, f"[思考中...]", "QQ")
         return
@@ -2341,7 +2411,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
         content_text, line, msg_time,
     )
     if app_can_read(group_id):
-        _app_record_message(group_id, message_id, line)
+        _app_record_message(group_id, message_id, line, real_ts=msg_time)
 
     add_to_history(sender_name, history_content, None, "QQ", quote=quote_info, target=target_name)
 
@@ -2628,7 +2698,9 @@ async def send_group_msg(group_id: str, text: str, reply_msg_id: int = None, at_
         if "我" in text:
             _bump_self_ref()
         if app_can_read(group_id):
-            _app_record_message(group_id, None, f"我说：{text}")
+            _app_record_message(
+                group_id, None, f"我说：{text}", real_ts=time.time()
+            )
         try:
             _chat_store.append({
                 "conversation_id": str(group_id), "message_id": "",
@@ -2704,7 +2776,9 @@ async def send_group_media(group_id: str, file_path: str, caption: str = "", as_
         _bump_message_sent()
         if app_can_read(group_id):
             tag = "表情包" if as_sticker else "图片"
-            _app_record_message(group_id, None, f"我发了一个{tag}")
+            _app_record_message(
+                group_id, None, f"我发了一个{tag}", real_ts=time.time()
+            )
         try:
             tag = "表情包" if as_sticker else "图片"
             _chat_store.append({
