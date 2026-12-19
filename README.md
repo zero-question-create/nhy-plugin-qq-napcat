@@ -1,6 +1,6 @@
 # QQ（NapCat）
 
-NapCat 反向 WebSocket 接入；QQ 昵称在连接后自动获取。
+NapCat 反向 WebSocket 接入；QQ 昵称在连接后自动获取；群名称在连接后通过 `get_group_list` / `get_group_info` 自动解析并缓存（也可在 `config/qq_manifest.json` 的 `group_names` 中手动指定或覆盖）。
 
 ## 安装
 

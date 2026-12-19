@@ -90,6 +90,7 @@ except ImportError:  # 直接以脚本方式运行 runtime.py 时
 CONFIG_PATH = str(PROJECT_DIR / "config" / "qq_manifest.json")
 CONFIG_EXAMPLE_PATH = str(PROJECT_DIR / "config" / "qq_manifest.example.json")
 IDENTITY_FILE = str(PROJECT_DIR / "data" / "test" / "qq_identity.json")
+GROUP_NAMES_FILE = str(PROJECT_DIR / "data" / "test" / "qq_group_names.json")
 WS_HOST = os.environ.get("WS_HOST", "0.0.0.0")
 WS_PORT = int(os.environ.get("WS_PORT", 6700))  # NapCat 配置中填写的端口
 WS_PATH = "/ws"
@@ -178,6 +179,94 @@ def get_qq_identity() -> dict:
     }
 
 
+# ========== QQ 群名称缓存（自动从 NapCat 获取，避免界面只显示“群聊1”）==========
+_group_names_lock = threading.RLock()
+_group_names = {}                     # group_id -> group_name
+
+
+def _clean_group_name(value) -> str:
+    return " ".join(str(value or "").split())[:80]
+
+
+def _load_group_names_file():
+    try:
+        with open(GROUP_NAMES_FILE, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return
+        clean = {}
+        for gid, name in data.items():
+            gid = str(gid or "").strip()
+            name = _clean_group_name(name)
+            if gid and name:
+                clean[gid] = name
+        with _group_names_lock:
+            _group_names.clear()
+            _group_names.update(clean)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+
+
+def _save_group_names_file():
+    try:
+        with _group_names_lock:
+            data = dict(_group_names)
+        os.makedirs(os.path.dirname(GROUP_NAMES_FILE), exist_ok=True)
+        atomic_write_json(GROUP_NAMES_FILE, data)
+    except Exception as e:
+        logger.debug(f"[QQ群名] 保存失败: {e}")
+
+
+def get_group_name(group_id: str) -> str:
+    """群名称：qq_manifest.json.group_names 可手动覆盖，其次用 NapCat 自动缓存。"""
+    gid = str(group_id or "").strip()
+    if not gid:
+        return ""
+    m = globals().get("manifest")
+    if m is not None:
+        override = _clean_group_name((getattr(m, "group_names", {}) or {}).get(gid))
+        if override:
+            return override
+    with _group_names_lock:
+        return _group_names.get(gid, "")
+
+
+def set_group_name(group_id: str, name: str, persist: bool = True) -> bool:
+    gid = str(group_id or "").strip()
+    clean = _clean_group_name(name)
+    if not gid or not clean:
+        return False
+    with _group_names_lock:
+        changed = _group_names.get(gid) != clean
+        if changed:
+            _group_names[gid] = clean
+    if changed and persist:
+        _save_group_names_file()
+    return True
+
+
+def remember_group_names(mapping: dict) -> int:
+    updated = 0
+    if not isinstance(mapping, dict):
+        return 0
+    with _group_names_lock:
+        for gid, name in mapping.items():
+            gid = str(gid or "").strip()
+            clean = _clean_group_name(name)
+            if not gid or not clean or _group_names.get(gid) == clean:
+                continue
+            _group_names[gid] = clean
+            updated += 1
+    if updated:
+        _save_group_names_file()
+    return updated
+
+
+_load_group_names_file()
+_group_name_tasks = set()
+_group_name_last_try = {}             # group_id -> 上次补拉群名时间（失败后 60 秒内不重复）
+
+
 def service_status() -> dict:
     """QQ 插件运行状态（供 registry / 面板聚合）。"""
     return {
@@ -205,8 +294,11 @@ def _conversation_ids() -> list:
 
 
 def _conversation_label(group_id: str) -> str:
-    """给人/行为提示词看的对话名；不暴露原始群号。"""
+    """给人/行为提示词看的对话名：优先真实群名，未知时才退回“群聊N”。"""
     group_id = str(group_id or "")
+    name = get_group_name(group_id)
+    if name:
+        return name
     try:
         index = _conversation_ids().index(group_id) + 1
         return f"群聊{index}"
@@ -232,12 +324,12 @@ def get_current_conversation() -> str:
 
 def _app_conversation_list() -> list:
     conversations = []
-    for index, group_id in enumerate(_conversation_ids(), start=1):
+    for group_id in _conversation_ids():
         with _app_lock:
             unread = int(_app_unread.get(group_id, 0))
         conversations.append({
             "id": group_id,
-            "label": f"群聊{index}",
+            "label": _conversation_label(group_id),
             "unread": unread,
         })
     return conversations
@@ -595,6 +687,8 @@ async def app_open_conversation(group_id: str) -> dict:
             _app_flush_tasks.add(task)
             task.add_done_callback(_app_flush_tasks.discard)
 
+    if not get_group_name(group_id):
+        await _ensure_group_name(group_id, timeout=5.0)
     label = _conversation_label(group_id)
     if delegate:
         detail = f"我点开了{label}的对话，让电脑看看窗口"
@@ -831,6 +925,15 @@ class QQManifest:
                 data = json.load(f)
             self.whitelist = {str(x) for x in data.get("whitelist_groups", [])}
             self.name_map = data.get("name_mapping", {})
+            raw_group_names = data.get("group_names")
+            self.group_names = (
+                {
+                    str(k): _clean_group_name(v)
+                    for k, v in raw_group_names.items()
+                    if str(k or "").strip() and _clean_group_name(v)
+                }
+                if isinstance(raw_group_names, dict) else {}
+            )
             logger.info(f"映射表加载成功，白名单群组：{self.whitelist}")
         except FileNotFoundError:
             import shutil
@@ -848,11 +951,21 @@ class QQManifest:
                 data = json.load(f)
             self.whitelist = {str(x) for x in data.get("whitelist_groups", [])}
             self.name_map = data.get("name_mapping", {})
+            raw_group_names = data.get("group_names")
+            self.group_names = (
+                {
+                    str(k): _clean_group_name(v)
+                    for k, v in raw_group_names.items()
+                    if str(k or "").strip() and _clean_group_name(v)
+                }
+                if isinstance(raw_group_names, dict) else {}
+            )
         except json.JSONDecodeError as e:
             # 配置文件语法损坏（多余逗号、缺引号等）。这里不再让整个 QQ 服务崩掉：
             # 退化为空名单并明确报错，用户改好文件重启即可。
             self.whitelist = set()
             self.name_map = {}
+            self.group_names = {}
             msg = (
                 f"{CONFIG_PATH} 解析失败（{e.msg}，第 {e.lineno} 行）："
                 f"请检查 JSON 语法，注意不要有多余逗号或未转义的引号"
@@ -2344,6 +2457,105 @@ async def fetch_login_info(websocket) -> Optional[dict]:
     return get_qq_identity()
 
 
+def _group_id_param(group_id: str):
+    gid = str(group_id or "").strip()
+    return int(gid) if gid.isdigit() else gid
+
+
+def _extract_group_name(data) -> str:
+    if not isinstance(data, dict):
+        return ""
+    return _clean_group_name(
+        data.get("group_name") or data.get("name") or ""
+    )
+
+
+async def _fetch_group_info_name(websocket, group_id: str, timeout: float = 6.0) -> str:
+    if websocket is None:
+        return ""
+    info = await _call_action(
+        websocket, "get_group_info", {"group_id": _group_id_param(group_id)},
+        timeout=timeout,
+    )
+    return _extract_group_name(info)
+
+
+async def fetch_group_names(websocket, group_ids=None) -> dict:
+    """连接后从 NapCat 拉群名：优先 get_group_list，缺失再逐个 get_group_info。"""
+    if websocket is None:
+        return {}
+    entries = []
+    try:
+        data = await _call_action(websocket, "get_group_list", {}, timeout=8.0)
+        if isinstance(data, list):
+            entries = data
+        elif isinstance(data, dict):
+            for key in ("groups", "list", "data"):
+                if isinstance(data.get(key), list):
+                    entries = data[key]
+                    break
+    except Exception as e:
+        logger.warning(f"[QQ群名] get_group_list 失败: {e}")
+    mapping = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        gid = str(item.get("group_id") or item.get("group") or "").strip()
+        name = _extract_group_name(item)
+        if gid and name:
+            mapping[gid] = name
+    updated = remember_group_names(mapping) if mapping else 0
+    if updated:
+        names = list(dict.fromkeys(mapping.values()))
+        logger.info(f"[QQ群名] 已获取 {updated} 个群名：{'、'.join(names[:8])}")
+    wanted = [
+        str(x).strip()
+        for x in (group_ids if group_ids is not None else _conversation_ids())
+        if str(x or "").strip()
+    ]
+    missing = [gid for gid in wanted if not get_group_name(gid)]
+    for gid in missing[:10]:
+        name = await _fetch_group_info_name(websocket, gid, timeout=5.0)
+        if name:
+            set_group_name(gid, name)
+            logger.info(f"[QQ群名] 已获取群名：{name}")
+    return {gid: get_group_name(gid) for gid in wanted if get_group_name(gid)}
+
+
+async def _ensure_group_name(group_id: str, timeout: float = 5.0) -> str:
+    gid = str(group_id or "").strip()
+    if not gid:
+        return ""
+    existing = get_group_name(gid)
+    if existing:
+        return existing
+    websocket = _napcat_websocket
+    if websocket is None:
+        return ""
+    name = await _fetch_group_info_name(websocket, gid, timeout=timeout)
+    if name:
+        set_group_name(gid, name)
+        logger.info(f"[QQ群名] 已获取群名：{name}")
+    return name
+
+
+def _schedule_group_name_fetch(group_id: str) -> None:
+    gid = str(group_id or "").strip()
+    if not gid or get_group_name(gid) or _napcat_websocket is None:
+        return
+    now = time.time()
+    with _group_names_lock:
+        if now - float(_group_name_last_try.get(gid) or 0) < 60.0:
+            return
+        _group_name_last_try[gid] = now
+    try:
+        task = asyncio.create_task(_ensure_group_name(gid, timeout=5.0))
+    except RuntimeError:
+        return
+    _group_name_tasks.add(task)
+    task.add_done_callback(_group_name_tasks.discard)
+
+
 async def send_group_msg(group_id: str, text: str, reply_msg_id: int = None, at_qq=None) -> bool:
     """
     发送群消息，支持引用回复与 @。
@@ -2608,6 +2820,12 @@ async def _bootstrap_connection(websocket):
     await fetch_login_info(websocket)
     if _napcat_websocket is websocket:
         _start_cognitive_loop()
+    # 群名解析不阻塞认知循环启动；完成后会刷新界面/提示词里的对话标签。
+    if _napcat_websocket is websocket:
+        try:
+            await fetch_group_names(websocket)
+        except Exception as e:
+            logger.warning(f"[QQ群名] 初始化获取失败: {e}")
 
 
 async def ws_handler(websocket):
@@ -2653,6 +2871,11 @@ async def ws_handler(websocket):
                     if group_id not in manifest.whitelist:
                         logger.debug(f"群 {group_id} 不在白名单，忽略")
                         continue
+                    event_group_name = _clean_group_name(data.get("group_name") or "")
+                    if event_group_name:
+                        set_group_name(group_id, event_group_name)
+                    if not get_group_name(group_id):
+                        _schedule_group_name_fetch(group_id)
                     if app_can_read(group_id) and not _external_reader_active():
                         task = asyncio.create_task(handle_group_message(data))
                         message_tasks.add(task)
