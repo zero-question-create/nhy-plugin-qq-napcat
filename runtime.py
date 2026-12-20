@@ -283,6 +283,15 @@ def _app_context():
     return APP_CONTEXT
 
 
+def _app_remember(line: str, real_ts: float = None):
+    """兼容新旧核心：新核心支持 real_ts，旧核心退化为普通 remember。"""
+    ctx = _app_context()
+    try:
+        ctx.remember(line, real_ts=real_ts)
+    except TypeError:
+        ctx.remember(line)
+
+
 def _conversation_ids() -> list:
     """稳定的对话顺序（按群号排序），用于生成“群聊1/群聊2”这种界面标签。"""
     with _app_lock:
@@ -538,7 +547,7 @@ def _app_record_message(group_id: str, message_id: str, line: str,
         _app_at_bottom[group_id] = at_bottom
         can_push = bool(_app_open and str(_app_current_group) == group_id)
     if push and can_push:
-        _app_context().remember(line, real_ts=msg_ts)
+        _app_remember(line, real_ts=msg_ts)
     return True
 
 
@@ -1718,7 +1727,7 @@ async def _handle_rich_message_shortcut(
         if not _app_record_message(
             group_id, message_id, line, real_ts=event_time or None
         ):
-            _app_context().remember(
+            _app_remember(
                 line, real_ts=event_time if event_time else None
             )
 
