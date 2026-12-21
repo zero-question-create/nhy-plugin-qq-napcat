@@ -67,7 +67,7 @@ if sys.platform == "linux":
     os.environ.setdefault("GTK_IM_MODULE", "fcitx")
     os.environ.setdefault("XMODIFIERS", "@im=fcitx")
 
-from core.llm_interface import describe_image_from_path, describe_image_full, describe_audio_from_path, describe_video_from_path, decompose_input
+from core.llm_interface import describe_image_from_path, describe_image_full, describe_audio_from_path, describe_video_from_path, decompose_input, is_media_failure_text
 from utils.event_bus import BUS
 from utils.metrics_probe import PROBE
 from utils.atomic_io import atomic_write_json
@@ -290,6 +290,12 @@ def _app_remember(line: str, real_ts: float = None):
         ctx.remember(line, real_ts=real_ts)
     except TypeError:
         ctx.remember(line)
+
+
+def _remember_mention_context(is_mentioned_me: bool, real_ts: float = None):
+    """被 @ 时额外并入一条提示，让上下文明确知道群里有人提到了自己。"""
+    if is_mentioned_me:
+        _app_remember("qq群有人提到了我", real_ts=real_ts)
 
 
 def _conversation_ids() -> list:
@@ -517,13 +523,14 @@ def _app_record_message(group_id: str, message_id: str, line: str,
                         push: bool = True, real_ts: float = None) -> bool:
     """把一条已读内容写入对话记录；push=True 时同时交给主进程。
 
-    返回 True 表示本次确实写入了对话记录；False 表示重复消息被跳过。
+    同一 message_id 先以未读预览写入时（只有“（发送了1个媒体）”），后台
+    解析出的完整内容会**原位替换**预览行，而不是被去重逻辑直接吞掉。
+    返回 True 表示本次确实写入/更新了对话记录；False 表示重复或无变化。
     """
     group_id = str(group_id or "")
+    message_id = str(message_id or "")
     line = str(line or "").strip()
     if not group_id or not line:
-        return False
-    if _app_mark_seen(message_id):
         return False
     try:
         msg_ts = float(real_ts) if real_ts is not None else time.time()
@@ -531,24 +538,51 @@ def _app_record_message(group_id: str, message_id: str, line: str,
         msg_ts = time.time()
     if msg_ts <= 0:
         msg_ts = time.time()
+
+    already_seen = _app_mark_seen(message_id) if message_id else False
     with _app_lock:
         transcript = _app_transcript.setdefault(group_id, deque(maxlen=_APP_TRANSCRIPT_MAX))
-        at_bottom = bool(_app_at_bottom.get(group_id, True))
-        overflow = transcript.maxlen is not None and len(transcript) >= transcript.maxlen
-        transcript.append((msg_ts, line))
-        if at_bottom:
-            _app_read_start[group_id] = max(0, len(transcript) - 6)
+        existing_index = None
+        if message_id:
+            for index, item in enumerate(transcript):
+                item_id = str(item[2] or "") if isinstance(item, (tuple, list)) and len(item) >= 3 else ""
+                if item_id == message_id:
+                    existing_index = index
+                    break
+        if existing_index is not None:
+            existing = transcript[existing_index]
+            existing_line = str(existing[1] or "").strip() if isinstance(existing, (tuple, list)) and len(existing) >= 2 else ""
+            if existing_line == line:
+                return False
+            # 预览行被完整描述替换：保留原时间戳与位置，避免同一秒内对话顺序跳动。
+            try:
+                existing_ts = float(existing[0])
+            except (TypeError, ValueError):
+                existing_ts = msg_ts
+            transcript[existing_index] = (existing_ts, line, message_id)
+            changed = True
         else:
-            # 正在往上翻时来了新消息：视图停在原处，不把阅读位置拽回底部。
-            start = int(_app_read_start.get(group_id, max(0, len(transcript) - 6)))
-            if overflow:
-                start = max(0, start - 1)
-            _app_read_start[group_id] = min(start, len(transcript))
-        _app_at_bottom[group_id] = at_bottom
+            if already_seen and message_id:
+                # 已经在别处记录过且当前 transcript 中没有这条预览：不再重复追加。
+                return False
+            at_bottom = bool(_app_at_bottom.get(group_id, True))
+            overflow = transcript.maxlen is not None and len(transcript) >= transcript.maxlen
+            entry = (msg_ts, line, message_id) if message_id else (msg_ts, line)
+            transcript.append(entry)
+            if at_bottom:
+                _app_read_start[group_id] = max(0, len(transcript) - 6)
+            else:
+                # 正在往上翻时来了新消息：视图停在原处，不把阅读位置拽回底部。
+                start = int(_app_read_start.get(group_id, max(0, len(transcript) - 6)))
+                if overflow:
+                    start = max(0, start - 1)
+                _app_read_start[group_id] = min(start, len(transcript))
+            _app_at_bottom[group_id] = at_bottom
+            changed = True
         can_push = bool(_app_open and str(_app_current_group) == group_id)
-    if push and can_push:
+    if push and can_push and changed:
         _app_remember(line, real_ts=msg_ts)
-    return True
+    return changed
 
 
 def _external_reader_active() -> bool:
@@ -701,7 +735,10 @@ async def app_open_conversation(group_id: str) -> dict:
                         (record.get("ts"), line),
                         default_ts=time.time(),
                     )
-                    transcript.append((ts, line))
+                    if record_id:
+                        transcript.append((ts, line, record_id))
+                    else:
+                        transcript.append((ts, line))
         preview_pairs = []
         for message_id, data, preview in pending:
             # 富消息（小程序/聊天记录）的预览只是占位：正文要等后台解析出摘要。
@@ -715,7 +752,10 @@ async def app_open_conversation(group_id: str) -> dict:
                 previews.append(preview)
                 preview_pairs.append((msg_ts, preview))
                 continue
-            transcript.append((msg_ts, preview))
+            if message_id:
+                transcript.append((msg_ts, preview, message_id))
+            else:
+                transcript.append((msg_ts, preview))
             previews.append(preview)
             preview_pairs.append((msg_ts, preview))
         _app_read_start[group_id] = max(0, len(transcript) - 6)
@@ -969,7 +1009,7 @@ _app_open = bool(config.get("qq_app_default_open", False))
 _app_current_group = ""
 _app_unread = {}                     # group_id -> 未读数
 _app_buffer = {}                     # group_id -> deque[(message_id, data, preview)]
-_app_transcript = {}                 # group_id -> deque[str]（已读过的对话内容）
+_app_transcript = {}                 # group_id -> deque[(ts, line[, message_id])]（已读过的对话内容）
 _app_read_start = {}                 # group_id -> 当前翻读窗口起点
 _app_seen_transcript_ids = set()     # 防止预览与正式处理重复写入
 _app_seen_transcript_order = deque(maxlen=500)
@@ -1263,14 +1303,14 @@ def _text_from_segments(message_segments) -> str:
 def _media_phrase(media_type: str, desc: str) -> str:
     """把媒体类型+描述渲染成自然短语（历史与增强输入共用，保证口径一致）。"""
     if media_type == "sticker":
-        return f"一个表情包，内容是“{desc}”"
+        return "一个表情包" if _is_generic_media_desc(desc) else f"一个表情包，内容是“{desc}”"
     if media_type == "image":
-        return f"一张图片，内容是“{desc}”"
+        return "一张图片" if _is_generic_media_desc(desc) else f"一张图片，内容是“{desc}”"
     if media_type == "record":
-        return f"一段录音，内容是“{desc}”"
+        return "一段录音" if _is_generic_media_desc(desc) else f"一段录音，内容是“{desc}”"
     if media_type == "note":
         return str(desc)
-    return f"一个视频，内容是“{desc}”"
+    return "一个视频" if _is_generic_media_desc(desc) else f"一个视频，内容是“{desc}”"
 
 
 def _app_line_from_message(sender_name: str, clean_text: str, media_list: list,
@@ -1308,8 +1348,39 @@ def _app_line_from_message(sender_name: str, clean_text: str, media_list: list,
 # NapCat 给群表情包的 summary 常常只是占位词，不是内容描述。
 _GENERIC_STICKER_SUMMARIES = {
     "动画表情", "表情", "表情包", "图片", "图片表情", "动态表情",
-    "商城表情", "商城表情包", "图片消息", "gif", "mface",
+    "商城表情", "商城表情包", "图片消息", "gif", "mface", "录音", "视频",
 }
+
+
+def _neutral_media_desc(media_type: str) -> str:
+    """解析失败时的中性占位：只说明媒体类型，不携带错误信息。"""
+    if media_type == "sticker":
+        return "表情包"
+    if media_type == "record":
+        return "录音"
+    if media_type == "video":
+        return "视频"
+    return "图片"
+
+
+def _sniff_image_ext(path: str) -> str:
+    """按文件头识别图片真实扩展名；识别不了返回空串。"""
+    try:
+        with open(str(path), "rb") as handle:
+            raw = handle.read(16)
+    except OSError:
+        return ""
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "webp"
+    if raw.startswith(b"BM"):
+        return "bmp"
+    return ""
 
 
 def _sticker_desc_from_summary(summary: str) -> str | None:
@@ -1345,7 +1416,9 @@ def _clip_media_caption(full: str, is_sticker: bool = False) -> str:
 def _is_generic_media_desc(desc: str) -> bool:
     """媒体描述是否为“表情包/商城表情包”这类零信息占位词（不据此建概念）。"""
     text = str(desc or "").strip().strip("[]【】（）()").strip()
-    return not text or text.lower() in _GENERIC_STICKER_SUMMARIES
+    if not text:
+        return True
+    return text.lower() in _GENERIC_STICKER_SUMMARIES or text in ("录音", "视频")
 
 
 def _attach_media_memory_ids(media_list: list, memory_ids: list, media_refs: list = None):
@@ -1662,6 +1735,7 @@ async def _handle_rich_message_shortcut(
     summary: str,
     total: int,
     event_time: float = 0.0,
+    mentioned: bool = False,
 ):
     """聊天记录快捷路径：摘要直接进短期上下文，不再让理解层拆解整段记录。
 
@@ -1730,6 +1804,7 @@ async def _handle_rich_message_shortcut(
             _app_remember(
                 line, real_ts=event_time if event_time else None
             )
+        _remember_mention_context(mentioned, event_time or None)
 
     PROBE.bump("message.chat_record_summary")
     logger.info(
@@ -1917,9 +1992,14 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
             async with _media_sem:
                 caption = ""
                 full = ""
-                if seg_type == "image":
+                media_store_id = ""
+                if seg_type in ("image", "mface"):
+                    # mface 是商城表情包：即使 summary 是占位词也优先解析真实图片内容。
+                    is_mface = seg_type == "mface"
                     chk_gif = file_format == "gif"
-                    chk_mface = bool(seg_data.get("emoji_id") or seg_data.get("emoji_package_id") or seg_data.get("key"))
+                    chk_mface = is_mface or bool(
+                        seg_data.get("emoji_id") or seg_data.get("emoji_package_id") or seg_data.get("key")
+                    )
                     summary = str(seg_data.get("summary") or "").strip()
                     chk_summary = "表情" in summary
                     chk_subtype = str(seg_data.get("sub_type")) == "1"
@@ -1929,19 +2009,26 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
                     full = await describe_image_full(
                         tmp_path, timeout=120.0, sticker=is_sticker
                     )
-                    if (not full or full.startswith("[图片识别失败")
-                            or full.startswith("[图片文件不存在")):
-                        full = _sticker_desc_from_summary(summary) if is_sticker else ""
-                        if not full:
+                    if not full or is_media_failure_text(full):
+                        summary_desc = _sticker_desc_from_summary(summary) if is_sticker else ""
+                        if summary_desc:
+                            full = summary_desc
+                        else:
                             full = await describe_image_from_path(
                                 tmp_path,
                                 max_chars=30 if is_sticker else 60,
                             )
-                    caption = _clip_media_caption(full, is_sticker)
-                    if full and not full.startswith("[图片识别失败"):
+                    if not full or is_media_failure_text(full):
+                        # 解析失败：绝不把“[图片识别失败...]”写进记忆/概念/全文库。
+                        full = ""
+                        caption = _neutral_media_desc(media_type)
+                        desc = caption
+                    else:
+                        caption = _clip_media_caption(full, is_sticker)
+                        desc = caption or full
                         try:
                             from core import media_store
-                            media_store.save_media(
+                            record = media_store.save_media(
                                 media_type,
                                 tmp_path,
                                 caption=caption,
@@ -1952,35 +2039,39 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
                                 emoji_id=str(seg_data.get("emoji_id") or ""),
                                 meta={"summary": summary},
                             )
+                            media_store_id = str((record or {}).get("id") or "")
+                            if not record:
+                                logger.warning(
+                                    f"媒体全文入库失败: save_media 返回空（{seg_type}, {os.path.basename(str(tmp_path))}）"
+                                )
                         except Exception as exc:
                             logger.warning(f"媒体全文入库失败: {exc}")
-                    desc = caption or full
                 elif seg_type == "record":
                     media_type = "record"
                     desc = await describe_audio_from_path(tmp_path)
-                    full = desc
+                    if not desc or is_media_failure_text(desc):
+                        desc = _neutral_media_desc("record")
+                        full = ""
+                    else:
+                        full = desc
                 else:
                     media_type = "video"
                     desc = await describe_video_from_path(tmp_path)
-                    full = desc
-                return (order, media_type, desc, full, tmp_path, owns_tmp_path)
+                    if not desc or is_media_failure_text(desc):
+                        desc = _neutral_media_desc("video")
+                        full = ""
+                    else:
+                        full = desc
+                return (order, media_type, desc, full, tmp_path, owns_tmp_path, media_store_id)
         except Exception as e:
             logger.warning(f"处理媒体失败: {e}")
-            return (order, None, None, "", tmp_path, owns_tmp_path)
+            return (order, None, None, "", tmp_path, owns_tmp_path, "")
 
     for seg in message_segments:
         seg_type = seg.get("type")
         if seg_type not in ("image", "record", "video", "mface"):
             continue
         seg_data = seg.get("data", {})
-
-        if seg_type == "mface":
-            # 商城表情包（NapCat 直报 mface）：没有可下载的图，只能用摘要；
-            # 摘要若只是“[动画表情]”这类占位词，退化为中性描述。
-            summary = str(seg_data.get("summary") or seg_data.get("key") or "")
-            media_list.append(("sticker", _sticker_desc_from_summary(summary) or "商城表情包"))
-            media_refs.append(None)
-            continue
 
         # 超出条数上限的媒体不再下载：记录 skipped，最后明确告诉辉夜。
         if len(media_tasks) + len(media_list) >= _media_max_items:
@@ -2017,7 +2108,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
         # 跨容器收图兜底：若既不是本地直接可读文件，也不是 HTTP 直链或 Base64，
         # 则尝试调用 NapCat 的 /get_image 接口获取下载直链或文件路径
         if not local_file and (not file_url or not str(file_url).startswith(("http://", "https://", "base64://"))):
-            if seg_type in ("image", "sticker"):
+            if seg_type in ("image", "mface", "sticker"):
                 try:
                     napcat_api = get_napcat_http_url()
                     file_param = seg_data.get("file") or file_url or ""
@@ -2039,6 +2130,12 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
 
         if not local_file and (not file_url or not str(file_url).startswith(("http://", "https://", "base64://"))):
             if not file_url or not os.path.isfile(str(file_url)):
+                if seg_type == "mface":
+                    # 确实拿不到可下载图时，才退回官方摘要（中性占位）。
+                    summary = str(seg_data.get("summary") or seg_data.get("key") or "")
+                    media_list.append(("sticker", _sticker_desc_from_summary(summary) or "商城表情包"))
+                    media_refs.append(None)
+                    continue
                 logger.warning(f"媒体没有可下载的 URL 或本地文件，类型={seg_type}")
                 continue
         tmp_path = None
@@ -2046,9 +2143,13 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
         try:
             parsed_url = urlparse(str(file_url or local_file))
             query_params = parse_qs(parsed_url.query)
-            default_format = os.path.splitext(str(file_url or local_file))[1].lstrip(".") or seg_data.get("format", "amr")
-            file_format = query_params.get('format', [default_format])[0]
-            file_format = re.sub(r"[^a-zA-Z0-9]", "", file_format).lower() or "amr"
+            url_ext = os.path.splitext(parsed_url.path)[1].lstrip(".")
+            seg_fmt = str(seg_data.get("format") or "").strip().lower()
+            default_format = url_ext or seg_fmt
+            file_format = query_params.get('format', [default_format])[0] if query_params.get('format') else default_format
+            file_format = re.sub(r"[^a-zA-Z0-9]", "", str(file_format)).lower()
+            if not file_format:
+                file_format = "amr" if seg_type == "record" else "bin"
 
             if local_file:
                 # NapCat 已把文件落在本地（同机部署环境），直接读，不复制不下载
@@ -2073,6 +2174,22 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
                             owns_tmp_path = True
             else:
                 tmp_path = str(file_url)
+
+            # 图片格式以文件头为准：NapCat 的图片 URL 常无扩展名，
+            # 不能退化成 ".amr"；嗅探后把临时文件改成真实后缀再交给保存/暂存。
+            if seg_type in ("image", "mface"):
+                sniffed = _sniff_image_ext(tmp_path)
+                if sniffed:
+                    file_format = sniffed
+                    if owns_tmp_path:
+                        base_path, cur_ext = os.path.splitext(tmp_path)
+                        if cur_ext.lower().lstrip(".") != sniffed:
+                            new_path = f"{base_path}.{sniffed}"
+                            try:
+                                os.replace(tmp_path, new_path)
+                                tmp_path = new_path
+                            except OSError:
+                                pass
         except Exception as e:
             logger.warning(f"媒体准备失败: {e}")
             if tmp_path and owns_tmp_path:
@@ -2099,7 +2216,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
 
     if media_tasks:
         described = await asyncio.gather(*media_tasks)
-        for _order, media_type, desc, full, tmp_path, owns_tmp_path in sorted(described, key=lambda x: x[0]):
+        for _order, media_type, desc, full, tmp_path, owns_tmp_path, media_store_id in sorted(described, key=lambda x: x[0]):
             if not media_type or not desc:
                 continue
             media_list.append((media_type, desc))
@@ -2109,7 +2226,13 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
             if media_type in ("image", "sticker"):
                 try:
                     from core.asset_library import register_pending
-                    ref = register_pending(media_type, tmp_path, desc)
+                    ref = register_pending(
+                        media_type,
+                        tmp_path,
+                        desc,
+                        full_description=full,
+                        media_id=media_store_id,
+                    )
                     if ref:
                         logger.info(f"媒体已登记暂存（{ref}）: {desc[:30]}")
                 except Exception as e:
@@ -2203,6 +2326,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
                 _app_record_message(
                     group_id, message_id, line, real_ts=msg_time
                 )
+                _remember_mention_context(is_mentioned_me, msg_time)
             return
         # 判断是否处于刚被吵醒的迷糊锁定状态
         if BIORHYTHM.woke_by_user and time.time() < BIORHYTHM.awake_until:
@@ -2230,6 +2354,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
         _archive_enriched(group_id, message_id, sender_name, "", "叫了一声", line, msg_time)
         if app_can_read(group_id):
             _app_record_message(group_id, message_id, line, real_ts=msg_time)
+            _remember_mention_context(is_mentioned_me, msg_time)
         BUS.message.emit(BOT_NAME, wake_reply, "QQ")
         return
 
@@ -2279,6 +2404,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
             summary=rich_extras.chat_summary,
             total=rich_extras.chat_total,
             event_time=_message_real_time(data),
+            mentioned=is_mentioned_me,
         )
         return
 
@@ -2323,6 +2449,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
             _app_record_message(
                 group_id, message_id, media_line, real_ts=msg_time
             )
+            _remember_mention_context(is_mentioned_me, msg_time)
         logger.info(f"纯媒体消息：0 次理解层，记忆入库 {len(user_mem_ids)} 条")
         BUS.message.emit(BOT_NAME, f"[思考中...]", "QQ")
         return
@@ -2421,6 +2548,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
     )
     if app_can_read(group_id):
         _app_record_message(group_id, message_id, line, real_ts=msg_time)
+        _remember_mention_context(is_mentioned_me, msg_time)
 
     add_to_history(sender_name, history_content, None, "QQ", quote=quote_info, target=target_name)
 
