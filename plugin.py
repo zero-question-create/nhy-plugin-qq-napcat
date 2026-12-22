@@ -115,9 +115,18 @@ class QQNapCatPlugin(Plugin):
     async def scroll_to_bottom(self) -> dict:
         return await runtime.app_scroll_to_bottom()
 
+    def is_running(self) -> bool:
+        try:
+            import panel_runtime
+            thread = panel_runtime.RUNTIME.qq_thread
+            return bool(thread and thread.is_alive())
+        except Exception:
+            return False
+
     def status(self) -> dict:
         data = super().status()
         data.update(runtime.service_status())
+        data["running"] = self.is_running()
         return data
 
 
