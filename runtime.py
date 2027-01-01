@@ -995,8 +995,11 @@ def _ignore_prefix() -> str:
 
 
 def get_napcat_token():
-    """NapCat 鉴权 Token（动态读取，保存设置后无需重启即可生效）。"""
-    return _cfg_str("napcat_token", "Nascence")
+    """NapCat 鉴权 Token（动态读取，保存设置后无需重启即可生效）。
+
+    不再提供弱默认口令；未配置时返回空字符串并在启动/连接时告警。
+    """
+    return _cfg_str("napcat_token", "")
 
 
 def get_napcat_http_url():
@@ -1115,6 +1118,71 @@ class QQManifest:
             BUS.task_error.emit(msg)
 
 manifest = QQManifest()
+
+_CONFIG_WARN_SIG = None
+
+
+def _weak_token_issues(value: str, min_len: int = 12) -> list:
+    """本地弱口令检查（保持对旧核心的兼容，不依赖新版 utils）。"""
+    text = str(value or "").strip()
+    if not text:
+        return []
+    issues = []
+    if len(text) < min_len:
+        issues.append(f"长度不足 {min_len} 位")
+    low = text.lower()
+    if low in {
+        "nascence", "huiye", "napcat", "wechat", "admin", "password",
+        "123456", "12345678", "qwerty", "token", "secret", "changeme",
+    } or any(word in low for word in ("nascence", "huiye", "napcat", "wechat", "admin", "123456")):
+        issues.append("是常见弱口令或包含项目/组件名称")
+    if text.isdigit():
+        issues.append("只包含数字")
+    if len(set(text)) < 5:
+        issues.append("字符种类过少")
+    return list(dict.fromkeys(issues))
+
+
+def log_config_warnings() -> list:
+    """检查 QQ 插件配置并输出一次性警告（启动/保存后调用）。"""
+    global _CONFIG_WARN_SIG
+    warnings = []
+    token = get_napcat_token()
+    if not token:
+        warnings.append(
+            "未设置 napcat_token：NapCat WebSocket/HTTP 鉴权不会启用；"
+            "请在控制面板填写 12 位以上随机 Token 并与 NapCat 配置一致"
+        )
+    else:
+        issues = _weak_token_issues(token)
+        if issues:
+            warnings.append(
+                "napcat_token 疑似弱口令：" + "、".join(issues)
+                + "；请更换为随机长 Token（不要与项目名/默认词相同）"
+            )
+    bot_qq = get_bot_qq()
+    if not bot_qq or bot_qq == "123456":
+        warnings.append("bot_qq 缺失或仍为默认占位值 123456（未连接 NapCat 时无法识别机器人自己）")
+    elif not str(bot_qq).isdigit():
+        warnings.append("bot_qq 应为纯数字 QQ 号")
+    active_group = get_active_group_id()
+    if not active_group or active_group == "123456":
+        warnings.append("active_group_id 缺失或仍为默认占位值 123456（主动发言可能没有目标群）")
+    elif not str(active_group).isdigit():
+        warnings.append("active_group_id 应为纯数字群号")
+    if not str(os.environ.get("NAPCAT_HTTP_URL") or _cfg_str("napcat_http_url", "")).strip():
+        warnings.append("未配置 napcat_http_url（NapCat 正向 HTTP 地址）")
+    if not manifest.whitelist:
+        warnings.append(
+            "config/qq_manifest.json 的 whitelist_groups 为空，所有 QQ 群消息都会被忽略"
+        )
+    signature = tuple(warnings)
+    if signature == _CONFIG_WARN_SIG:
+        return warnings
+    _CONFIG_WARN_SIG = signature
+    for item in warnings:
+        logger.warning("[配置检查] %s", item)
+    return warnings
 
 # 运行时动态学到的群成员昵称：QQ 群里常见的名片/昵称不必手工写进 qq_manifest，
 # 收到消息时顺手记下来，之后主动发言里的 @昵称 也能解析成真正的 at 消息段。
@@ -3274,6 +3342,10 @@ def request_shutdown():
 
 async def start_server():
     """启动 WebSocket 服务器，附带定时保存"""
+    try:
+        log_config_warnings()
+    except Exception:
+        pass
     logger.info(f"当前记忆数: {len(memories)}")
     if not memories:
         logger.warning("[主动发言] 记忆库为空，发散任务将空闲等待")

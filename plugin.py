@@ -85,6 +85,11 @@ class QQNapCatPlugin(Plugin):
         return runtime._external_reader_active()
 
     async def start(self) -> None:
+        # 启动前先做配置体检：缺失/弱 Token、占位 QQ/群号、空白名单都写警告
+        try:
+            runtime.log_config_warnings()
+        except Exception:
+            pass
         # 复用面板已有的线程管理（初始化 Ollama/记忆、启动后台事件循环）
         import panel_runtime
         panel_runtime.RUNTIME.start_qq()
