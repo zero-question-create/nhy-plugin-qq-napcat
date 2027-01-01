@@ -283,19 +283,39 @@ def _app_context():
     return APP_CONTEXT
 
 
-def _app_remember(line: str, real_ts: float = None):
-    """兼容新旧核心：新核心支持 real_ts，旧核心退化为普通 remember。"""
+def _app_remember(line: str, real_ts: float = None, ttl: float = None):
+    """兼容新旧核心：新核心支持 real_ts / ttl，旧核心退化为普通 remember。"""
     ctx = _app_context()
     try:
-        ctx.remember(line, real_ts=real_ts)
+        ctx.remember(line, real_ts=real_ts, ttl=ttl)
     except TypeError:
-        ctx.remember(line)
+        try:
+            ctx.remember(line, real_ts=real_ts)
+        except TypeError:
+            ctx.remember(line)
 
 
 def _remember_mention_context(is_mentioned_me: bool, real_ts: float = None):
-    """被 @ 时额外并入一条提示，让上下文明确知道群里有人提到了自己。"""
-    if is_mentioned_me:
-        _app_remember("qq群有人提到了我", real_ts=real_ts)
+    """被 @ 时并入一条有时效的提示。
+
+    这条提示只是“此刻有人在 @ 我”的一次性提醒：必须用当前时间 + 短 TTL，
+    且先清掉旧提示。此前它用消息时间永久留在 pinned 上下文里，导致行为层
+    几天后还在找“那条提到我的消息”，反复打开对话/翻历史。
+    """
+    if not is_mentioned_me:
+        return
+    try:
+        ctx = _app_context()
+        try:
+            ctx.forget_prefix(("qq群有人提到了我",))
+        except Exception:
+            pass
+        try:
+            ctx.remember("qq群有人提到了我", real_ts=time.time(), ttl=180.0)
+        except TypeError:
+            ctx.remember("qq群有人提到了我", real_ts=time.time())
+    except Exception:
+        pass
 
 
 def _conversation_ids() -> list:
@@ -369,7 +389,7 @@ def _app_preview_from_data(data: dict) -> str:
     """给未读缓冲用的轻量预览：不调用 LLM，不下载媒体。"""
     group_id = str(data.get("group_id") or "")
     sender_id = str(data.get("user_id") or "")
-    sender_name = manifest.name_map.get(group_id, {}).get(sender_id)
+    sender_name = _member_name(group_id, sender_id)
     if not sender_name:
         sender = data.get("sender", {}) or {}
         sender_name = sender.get("card") or sender.get("nickname") or sender_id or "某人"
@@ -401,8 +421,6 @@ def _app_preview_from_data(data: dict) -> str:
         text = f"{text}（{note_text}）" if text else f"（{note_text}）"
     if not text:
         text = "（没有说话）"
-    if len(text) > 200:
-        text = text[:200] + "…"
     return f"{sender_name}说：{text}"
 
 
@@ -422,7 +440,7 @@ def _archive_preview(data: dict):
     group_id = str(data.get("group_id") or "")
     message_id = _message_id_of(data)
     sender_id = str(data.get("user_id") or "")
-    sender_name = manifest.name_map.get(group_id, {}).get(sender_id)
+    sender_name = _member_name(group_id, sender_id)
     if not sender_name:
         sender = data.get("sender", {}) or {}
         sender_name = sender.get("card") or sender.get("nickname") or sender_id or "某人"
@@ -430,8 +448,6 @@ def _archive_preview(data: dict):
     text, _mentions = parse_cq_code(raw_str)
     if not text:
         text = _text_from_segments(data.get("message", []))
-    if len(text) > 300:
-        text = text[:300] + "…"
     _chat_store.append({
         "conversation_id": group_id,
         "message_id": message_id,
@@ -449,7 +465,7 @@ def _archive_enriched(group_id: str, message_id: str, sender: str, text: str,
         "message_id": str(message_id or ""),
         "ts": ts,
         "sender": str(sender or ""),
-        "text": str(text or "")[:300],
+        "text": str(text or ""),
         "media_text": str(media_text or ""),
         "line": str(line or ""),
     })
@@ -675,6 +691,9 @@ async def app_open() -> dict:
         "conversations": conversations,
         "open": True,
         "unread": total,
+        # 一次性状态：打开状态/未读数由 APP_CONTEXT 实时刷新，不要把这句话
+        # 永久写进 pinned 记忆（否则会一直说“没有未读消息”）。
+        "transient": True,
     }
 
 
@@ -964,6 +983,17 @@ def get_active_group_id():
     return _cfg_str("active_group_id", "123456")
 
 
+def _ignore_prefix() -> str:
+    """忽略字符（控制面板可配置，默认 #）；空字符串表示不启用忽略。"""
+    try:
+        value = config.get("qq_ignore_prefix", None)
+    except Exception:
+        value = None
+    if value is None:
+        return "#"
+    return str(value)
+
+
 def get_napcat_token():
     """NapCat 鉴权 Token（动态读取，保存设置后无需重启即可生效）。"""
     return _cfg_str("napcat_token", "Nascence")
@@ -989,7 +1019,7 @@ _recent_msg_list = []      # 有序存储 (sender_id, clean_text)
 _recent_msg_set = set()    # 快速查找去重
 MAX_RECENT_MESSAGES = 20
 
-IGNORE_PREFIX = "#"     # 前缀特殊字符
+_IGNORE_PREFIX_DEFAULT = "#"     # 兼容旧引用；实际以 _ignore_prefix() 动态读取为准
 
 _final_save_done = False            # 全局保存标识
 _sleep_maintenance_done = False     # 本次睡眠是否已做过维护（避免重复全量落盘）
@@ -1086,6 +1116,37 @@ class QQManifest:
 
 manifest = QQManifest()
 
+# 运行时动态学到的群成员昵称：QQ 群里常见的名片/昵称不必手工写进 qq_manifest，
+# 收到消息时顺手记下来，之后主动发言里的 @昵称 也能解析成真正的 at 消息段。
+_learned_names_lock = threading.RLock()
+_learned_names = {}  # group_id -> {qq: name}
+
+
+def _remember_member_name(group_id: str, qq: str, name: str):
+    gid = str(group_id or "").strip()
+    uid = str(qq or "").strip()
+    text = str(name or "").strip()
+    if not gid or not uid or not uid.isdigit() or not text:
+        return
+    if len(text) > 40:
+        return
+    with _learned_names_lock:
+        _learned_names.setdefault(gid, {})[uid] = text
+
+
+def _member_name(group_id: str, qq: str, default=None):
+    gid = str(group_id or "").strip()
+    uid = str(qq or "").strip()
+    if gid and uid:
+        with _learned_names_lock:
+            learned = _learned_names.get(gid, {}).get(uid)
+        if learned:
+            return learned
+        configured = (manifest.name_map.get(gid) or {}).get(uid)
+        if configured:
+            return configured
+    return default
+
 # ---------- 工具函数 ----------
 def parse_cq_code(text: str) -> Tuple[str, List[str]]:
     """移除CQ码，提取被@的QQ号列表（兼容扩展字段如 text/name 以及参数顺序）"""
@@ -1112,7 +1173,7 @@ def build_augmented_input(sender_name: str, raw_text: str, mentions: List[str], 
     elif mentions:
         mapped_names = []
         for qq in mentions:
-            name = manifest.name_map.get(group_id, {}).get(qq, qq)
+            name = _member_name(group_id, qq, qq)
             mapped_names.append(name)
         target_str = "、".join(mapped_names)
         return f'{sender_name}对{target_str}说：“{text_content}”'
@@ -1338,8 +1399,6 @@ def _app_line_from_message(sender_name: str, clean_text: str, media_list: list,
         )
     if not text:
         text = "（没有说话）"
-    if len(text) > 300:
-        text = text[:300] + "…"
     if target_name:
         return f"{sender_name}对{target_name}说：{text}"
     return f"{sender_name}说：{text}"
@@ -1556,14 +1615,18 @@ def _resolve_at_mentions(text: str, group_id: str) -> tuple:
     """
     if not text or "@" not in text:
         return [], text
-    mapping = manifest.name_map.get(str(group_id), {}) or {}
-    if not mapping:
-        return [], text
-
     name_to_qq = {}
-    for qq, name in mapping.items():
+    configured = manifest.name_map.get(str(group_id), {}) or {}
+    for qq, name in configured.items():
         if name:
             name_to_qq[str(name)] = str(qq)
+    with _learned_names_lock:
+        learned = dict(_learned_names.get(str(group_id), {}) or {})
+    for qq, name in learned.items():
+        if name:
+            name_to_qq.setdefault(str(name), str(qq))
+    if not name_to_qq:
+        return [], text
 
     resolved = []
     cleaned = text
@@ -1864,8 +1927,8 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
     except Exception:
         pass
 
-    # 发送人判定：优先配置映射名 → 群昵称(card) → QQ昵称(nickname)
-    sender_name = manifest.name_map.get(group_id, {}).get(sender_id)
+    # 发送人判定：优先配置映射名/运行时学到的昵称 → 群昵称(card) → QQ昵称(nickname)
+    sender_name = _member_name(group_id, sender_id)
     if sender_name:
         logger.debug(f"发送人命中配置映射: {sender_id} -> {sender_name}")
     else:
@@ -1879,6 +1942,16 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
             # 群昵称和QQ昵称均缺失（NapCat 应始终提供 nickname），忽略该消息
             logger.warning(f"发送人 {sender_id} 无昵称信息，忽略该消息")
             return
+    # 记住观测到的群名片/昵称，供后续主动 @名字 解析
+    _remember_member_name(group_id, sender_id, sender_name)
+    for seg in data.get("message") or []:
+        if not isinstance(seg, dict) or seg.get("type") != "at":
+            continue
+        seg_data = seg.get("data") or {}
+        at_qq = str(seg_data.get("qq") or "").strip()
+        at_name = str(seg_data.get("name") or seg_data.get("text") or "").strip().lstrip("@")
+        if at_qq and at_name and at_qq != get_bot_qq():
+            _remember_member_name(group_id, at_qq, at_name)
 
     raw_str = data.get("raw_message", "")
     clean_text, mentions = parse_cq_code(raw_str)
@@ -1915,13 +1988,15 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
     )
     is_mentioned_me = (bot_qq in mentions) or ("all" in mentions) or text_has_bot_name
 
-    # 消息前缀忽略
-    if clean_text.lstrip().startswith(IGNORE_PREFIX):
-        logger.info(f"消息以忽略前缀 '{IGNORE_PREFIX}' 开头，忽略")
-        return
-    elif IGNORE_PREFIX in clean_text:           # 包含即忽略
-        logger.info(f"消息包含忽略字符 '{IGNORE_PREFIX}' ，忽略")
-        return
+    # 消息前缀忽略（字符可在控制面板 QQ 配置里自定义；空表示关闭）
+    ignore_prefix = _ignore_prefix()
+    if ignore_prefix:
+        if clean_text.lstrip().startswith(ignore_prefix):
+            logger.info(f"消息以忽略前缀 '{ignore_prefix}' 开头，忽略")
+            return
+        elif ignore_prefix in clean_text:           # 包含即忽略
+            logger.info(f"消息包含忽略字符 '{ignore_prefix}' ，忽略")
+            return
     for name in sorted(bot_names, key=len, reverse=True):
         if name:
             clean_text = clean_text.replace(f"@{name}", "")
@@ -1945,7 +2020,7 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
     elif mentions:
         mapped_names = []
         for qq in mentions:
-            name = manifest.name_map.get(group_id, {}).get(qq, qq)
+            name = _member_name(group_id, qq, qq)
             mapped_names.append(name)
         target_name = "、".join(mapped_names)
 
@@ -2219,7 +2294,9 @@ async def _handle_group_message_impl(data: dict, from_flush: bool = False):
         for _order, media_type, desc, full, tmp_path, owns_tmp_path, media_store_id in sorted(described, key=lambda x: x[0]):
             if not media_type or not desc:
                 continue
-            media_list.append((media_type, desc))
+            # 对话/记忆/历史使用完整解析文字；短标题只用于动作提示与 media_store 摘要。
+            display_desc = str(full or desc).strip() or desc
+            media_list.append((media_type, display_desc))
             ref = None
             # 图片/表情包登记为暂存，供本轮动作抉择决定是否收藏
             # （必须在临时文件删除之前登记：暂存会复制一份副本）
@@ -2559,6 +2636,29 @@ SEND_ACK_TIMEOUT = 5.0   # 等待 NapCat 回执的秒数；超时即视为未送
 MEDIA_ACK_TIMEOUT = 15.0  # 图片/表情包要经 NapCat 上传到 QQ，5 秒经常不够
 
 
+async def _ws_send_json(websocket, payload: dict, attempts: int = 3) -> tuple[bool, str]:
+    """把 JSON 帧发给 NapCat；对 websockets 缓冲区瞬态错误做有限重试。
+
+    实测大表情包发送时 websockets 偶发：
+    `Existing exports of data: object cannot be re-sized`
+    这是本地发送缓冲区重分配失败（通常发生在帧尚未完整写出时），
+    重试 2~3 次即可成功；不重试会把“其实能发出去的表情包”误记为未送达。
+    """
+    text = json.dumps(payload, ensure_ascii=False)
+    last_error = ""
+    for attempt in range(max(1, int(attempts))):
+        try:
+            await websocket.send(text)
+            return True, ""
+        except Exception as exc:
+            last_error = str(exc)
+            transient = "Existing exports of data" in last_error
+            if not transient or attempt >= attempts - 1:
+                break
+            await asyncio.sleep(0.05 * (attempt + 1))
+    return False, last_error
+
+
 async def _send_action_and_wait(websocket, payload: dict, echo: str,
                                 timeout: float = None) -> bool:
     """发送 OneBot Action 并等待 NapCat 回执，返回是否确认成功。
@@ -2577,7 +2677,10 @@ async def _send_action_and_wait(websocket, payload: dict, echo: str,
     try:
         async with _action_lock:
             _pending_actions[echo] = future
-            await websocket.send(json.dumps(payload, ensure_ascii=False))
+            sent, send_error = await _ws_send_json(websocket, payload)
+        if not sent:
+            logger.error(f"发送失败（echo={echo}）: {send_error}")
+            return False
         response = await asyncio.wait_for(future, timeout=wait)
         ok = str(response.get("status") or "").lower() == "ok"
         if not ok:
@@ -2619,11 +2722,14 @@ async def _call_action(websocket, action: str, params: dict = None, timeout: flo
     try:
         async with _action_lock:
             _pending_actions[echo] = future
-            await websocket.send(json.dumps({
+            sent, send_error = await _ws_send_json(websocket, {
                 "action": action,
                 "params": params or {},
                 "echo": echo,
-            }, ensure_ascii=False))
+            })
+        if not sent:
+            logger.warning(f"NapCat Action 发送失败（{action}）: {send_error}")
+            return None
         response = await asyncio.wait_for(future, timeout=timeout)
         if str(response.get("status") or "").lower() != "ok":
             logger.warning(f"NapCat Action 失败（{action}）: {response}")
@@ -2842,7 +2948,7 @@ async def send_group_msg(group_id: str, text: str, reply_msg_id: int = None, at_
             _chat_store.append({
                 "conversation_id": str(group_id), "message_id": "",
                 "ts": time.time(), "sender": get_bot_qq_display_name(),
-                "text": str(text)[:300], "line": f"我说：{text}",
+                "text": str(text), "line": f"我说：{text}",
             })
         except Exception:
             pass
@@ -2944,11 +3050,14 @@ async def fetch_quoted_message(msg_id: str, fallback_group_id: str = "") -> Opti
             _action_counter += 1
             echo = f"nascence-get-msg-{_action_counter}"
             _pending_actions[echo] = future
-            await websocket.send(json.dumps({
+            sent, send_error = await _ws_send_json(websocket, {
                 "action": "get_msg",
                 "params": {"message_id": int(msg_id)},
                 "echo": echo,
-            }, ensure_ascii=False))
+            })
+        if not sent:
+            logger.error("获取引用消息发送失败 (msg_id=%s): %s", msg_id, send_error)
+            return None
         response = await asyncio.wait_for(future, timeout=10)
         if response.get("status") != "ok":
             logger.error("获取引用消息失败 (msg_id=%s): %s", msg_id, response)
@@ -2982,7 +3091,7 @@ async def fetch_quoted_message(msg_id: str, fallback_group_id: str = "") -> Opti
             quoted_sender = get_bot_qq_name() or BOT_NAME
         else:
             quoted_sender = (
-                manifest.name_map.get(quoted_group_id, {}).get(quoted_sender_id)
+                _member_name(quoted_group_id, quoted_sender_id)
                 or quoted_sender_data.get("card")
                 or quoted_sender_data.get("nickname")
                 or quoted_sender_id

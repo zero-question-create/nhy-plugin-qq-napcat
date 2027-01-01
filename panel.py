@@ -18,6 +18,7 @@ _CFG_FIELDS = {
     "napcat_token": "napcat_token",
     "napcat_http_url": "napcat_http_url",
     "qq_reader_mode": "qq_reader_mode",
+    "qq_ignore_prefix": "qq_ignore_prefix",
 }
 
 _SECRET_FIELDS = {"napcat_token"}
@@ -77,6 +78,13 @@ class QQPanelProvider(PanelProvider):
                     ],
                     "help": "auto：默认由平台自己读；desktop：改由电脑插件读已打开的 QQ 窗口（不登录、不顶号，窗口不存在时自动退回）；self：只用 QQ 插件自己的协议解析。",
                 },
+                {
+                    "key": "qq_ignore_prefix",
+                    "label": "忽略字符",
+                    "type": "text",
+                    "placeholder": "#",
+                    "help": "消息以该字符开头或包含该字符时忽略，不会进入解析/记忆。默认 #；留空表示不启用忽略。",
+                },
             ],
             "hint": self.hint,
             "save_label": "保存 QQ 配置",
@@ -85,7 +93,14 @@ class QQPanelProvider(PanelProvider):
     def values(self, plugin) -> dict:
         from config.api_config import config
 
-        values = {key: str(config.get(cfg_key) or "") for key, cfg_key in _CFG_FIELDS.items()}
+        values = {}
+        for key, cfg_key in _CFG_FIELDS.items():
+            if cfg_key in config:
+                values[key] = str(config.get(cfg_key) if config.get(cfg_key) is not None else "")
+            elif key == "qq_ignore_prefix":
+                values[key] = "#"
+            else:
+                values[key] = str(config.get(cfg_key) or "")
         for key in _SECRET_FIELDS:
             values[key] = ""
             values[f"_has_{key}"] = bool(str(config.get(_CFG_FIELDS[key]) or "").strip())
@@ -123,7 +138,7 @@ class QQPanelProvider(PanelProvider):
             value = str(values.get(key) or "").strip()
             if key in _SECRET_FIELDS and not value:
                 continue
-            if not value:
+            if not value and key != "qq_ignore_prefix":
                 continue
             cfg[cfg_key] = value
 
